@@ -27,6 +27,7 @@ for latent in "${latent_modes[@]}"; do
             --transfer-model all \
             --penalty-norm "$norm" \
             --run-name "$name" \
+            --resume \
             "${extra[@]}" &
         pids+=($!)
     done

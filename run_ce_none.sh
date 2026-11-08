@@ -9,4 +9,5 @@ python src/main.py \
     --transfer-model all \
     --objective ce \
     --penalty-norm none \
-    --run-name resnet50_ce_none_pixel
+    --run-name resnet50_ce_none_pixel \
+    --resume

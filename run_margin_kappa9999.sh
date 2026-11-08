@@ -13,7 +13,8 @@ for norm in l1 l2 paper none; do
         --objective margin \
         --kappa 9999 \
         --penalty-norm "$norm" \
-        --run-name "$name" &
+        --run-name "$name" \
+        --resume &
     pids+=("$!")
 done
 

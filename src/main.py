@@ -54,6 +54,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--latent-mode", action="store_true",
         help="Compute the soft penalty between the adversarial and original latent vectors instead of images.",
     )
+    parser.add_argument(
+        "--resume", action="store_true",
+        help="Reuse an existing run directory and skip images that were already generated.",
+    )
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit <= 0:
         parser.error("--limit must be positive")
@@ -188,7 +192,7 @@ def run_experiment(args: argparse.Namespace, run_dir: Path) -> None:
     logger.info("Attack settings | %s", settings)
     torch.manual_seed(cfg.SEED)
     image_dir = run_dir / "images"
-    image_dir.mkdir()
+    image_dir.mkdir(exist_ok=args.resume)
     logger.info("Loading VAE | model=%s", cfg.VAE_MODEL)
     vae = AutoencoderKL.from_pretrained(cfg.VAE_MODEL, subfolder="vae", torch_dtype=torch.float16)
     cast(nn.Module, vae).to(args.device)
@@ -201,11 +205,17 @@ def run_experiment(args: argparse.Namespace, run_dir: Path) -> None:
         unit="image", dynamic_ncols=True, disable=None,
     )
     for index, (path, label) in enumerate(progress, 1):
+        output_path = image_dir / f"{path.stem}_adversarial.png"
+        if args.resume and output_path.exists():
+            logger.info("Skipping existing image %d/%d | path=%s", index, len(samples), output_path)
+            continue
         logger.info("Generating image %d/%d | input=%s | class_id=%d", index, len(samples), path.name, label)
         with Image.open(path) as source:
             adversarial = generate_adversarial_image(vae, surrogate, source, label, **settings)
-        output_path = image_dir / f"{path.stem}_adversarial.png"
-        adversarial.save(output_path)
+        # Write atomically so an interrupted run never leaves a truncated PNG to be skipped.
+        temp_path = output_path.with_name(output_path.name + ".tmp")
+        adversarial.save(temp_path, format="PNG")
+        temp_path.replace(output_path)
         logger.info("Saved adversarial image | path=%s", output_path)
     del surrogate, vae
     if str(args.device).startswith("cuda"):
@@ -234,7 +244,7 @@ def run_experiment(args: argparse.Namespace, run_dir: Path) -> None:
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     run_dir = args.output_dir / args.surrogate / args.run_name
-    run_dir.mkdir(parents=True, exist_ok=False)
+    run_dir.mkdir(parents=True, exist_ok=args.resume)
     handlers = [logging.StreamHandler(), logging.FileHandler(run_dir / "run.log", encoding="utf-8")]
     formatter = logging.Formatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s")
     logger.setLevel(logging.INFO)
