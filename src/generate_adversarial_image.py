@@ -35,6 +35,7 @@ class AttackSettings(TypedDict):
     kappa: float
     penalty_norm: str
     latent_mode: bool
+    lr_schedule: bool
     log_interval: int
 
 
@@ -61,12 +62,17 @@ def generate_adversarial_image(
     kappa: float = 0.0,
     penalty_norm: str = "l2",
     latent_mode: bool = False,
+    lr_schedule: bool = False,
     log_interval: int,
 ) -> Image.Image:
     """Attack one PIL image and return its final RGB image.
 
     Both models must already be on the same device. They are frozen and placed
     in evaluation mode. The caller controls seeding, logging, and saving.
+
+    With ``lr_schedule`` the Adam step size is ``learning_rate * gamma``, where
+    gamma (clamped to [0.1, 10]) shrinks by 0.9 when the mean pixel distance
+    grows and grows by 1.1 when it shrinks. Without it the rate is constant.
     """
     if min(steps, k, smoothing_interval, log_interval) <= 0:
         raise ValueError("Steps, EOT samples, smoothing interval, and log interval must be positive.")
@@ -118,16 +124,17 @@ def generate_adversarial_image(
             logger.error("Non-finite loss at step %d/%d", step, steps)
             raise FloatingPointError(f"Non-finite loss at step {step}/{steps}.")
 
-        cur_distance = (adversarial.detach() - original).abs().mean().item()
-        if previous_distance is not None:
-            if cur_distance > previous_distance:
-                gamma *= 0.9
-            elif cur_distance < previous_distance:
-                gamma *= 1.1
-        gamma = max(0.1, min(10.0, gamma))
-        previous_distance = cur_distance
-        for group in optimizer.param_groups:
-            group["lr"] = learning_rate * gamma
+        if lr_schedule:
+            cur_distance = (adversarial.detach() - original).abs().mean().item()
+            if previous_distance is not None:
+                if cur_distance > previous_distance:
+                    gamma *= 0.9
+                elif cur_distance < previous_distance:
+                    gamma *= 1.1
+            gamma = max(0.1, min(10.0, gamma))
+            previous_distance = cur_distance
+            for group in optimizer.param_groups:
+                group["lr"] = learning_rate * gamma
 
         if step == 1 or step % log_interval == 0 or step == steps:
             progress.set_postfix(

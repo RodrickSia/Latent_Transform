@@ -15,6 +15,7 @@ for objective in ce margin; do
             --transfer-model all \
             --objective "$objective" \
             --penalty-norm "$norm" \
+            --lr-schedule \
             --run-name "resnet50_${objective}_schedule_${norm}_pixel" \
             --resume
     done

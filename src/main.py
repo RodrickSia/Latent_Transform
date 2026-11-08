@@ -55,6 +55,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Compute the soft penalty between the adversarial and original latent vectors instead of images.",
     )
     parser.add_argument(
+        "--lr-schedule", action="store_true",
+        help="Scale the learning rate by gamma each step: x0.9 when the mean pixel "
+        "distance grows, x1.1 when it shrinks, clamped to [0.1, 10]. Default: constant rate.",
+    )
+    parser.add_argument(
         "--resume", action="store_true",
         help="Reuse an existing run directory and skip images that were already generated.",
     )
@@ -169,6 +174,7 @@ def run_experiment(args: argparse.Namespace, run_dir: Path) -> None:
         "std": cfg.IMAGENET_STD, "objective": args.objective,
         "kappa": args.kappa, "penalty_norm": args.penalty_norm,
         "latent_mode": args.latent_mode,
+        "lr_schedule": args.lr_schedule,
         "log_interval": cfg.LOG_INTERVAL,
     }
     manifest = {

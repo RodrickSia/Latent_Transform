@@ -1,5 +1,6 @@
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -63,7 +64,7 @@ class ExperimentTests(unittest.TestCase):
         ):
             main.main([
                 "--device", "cpu", "--data-dir", str(self.images),
-                "--output-dir", str(self.output), *extra,
+                "--output-dir", str(self.output), "--run-name", "test", *extra,
             ])
 
     def test_progress_and_experiment_artifacts(self):
@@ -114,6 +115,22 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(list((run / "images").glob("*.png")), [])
         self.assertFalse((run / "results.json").exists())
         self.assertEqual(json.loads((run / "run.json").read_text())["status"], "failed")
+
+    def test_lr_schedule_flag_reaches_attack_and_manifest(self):
+        for extra, expected in (((), False), (("--lr-schedule",), True)):
+            with self.subTest(extra=extra):
+                captured = []
+
+                def fake_attack(vae, surrogate, image, label, **settings):
+                    captured.append(settings["lr_schedule"])
+                    return Image.new("RGB", (cfg.W, cfg.H))
+
+                shutil.rmtree(self.output, ignore_errors=True)
+                with patch.object(main, "generate_adversarial_image", side_effect=fake_attack):
+                    self.run_main("--transfer-model", "resnet50", "--limit", "1", *extra)
+                self.assertEqual(captured, [expected])
+                manifest = json.loads((self.output / "resnet50" / "test" / "run.json").read_text())
+                self.assertIs(manifest["settings"]["lr_schedule"], expected)
 
     def test_invalid_cli_arguments(self):
         for args in (
@@ -346,13 +363,44 @@ class SingleImageTests(unittest.TestCase):
                         learning_rate=0.1, smoothing_interval=len(distances) + 1,
                         kernel_size=3, sigma=0.5, width=32, height=32, crop_size=16,
                         mean=cfg.IMAGENET_MEAN, std=cfg.IMAGENET_STD,
-                        log_interval=len(distances),
+                        lr_schedule=True, log_interval=len(distances),
                     )
 
                 for actual, expected in zip(rates, expected_rates, strict=True):
                     self.assertAlmostEqual(actual, expected)
                 for decoded, updated in zip(decoded_latents[1:], updates, strict=True):
                     torch.testing.assert_close(decoded, updated)
+
+    def test_learning_rate_constant_without_schedule(self):
+        rates = []
+
+        class RecordingAdam(torch.optim.Adam):
+            def step(self, closure=None):
+                rates.append(self.param_groups[0]["lr"])
+                return super().step(closure)
+
+        distances = iter([0.0, 0.3, 0.1, 0.5, 0.2])
+
+        def decode(latent, return_dict=False):
+            output = nn.functional.interpolate(latent - latent.detach(), size=(32, 32))
+            return (output + (2 * next(distances, 0.2) - 1),)
+
+        vae = TinyVAE()
+        with patch("generate_adversarial_image.torch.optim.Adam", RecordingAdam), patch.object(
+            vae, "decode", side_effect=decode
+        ), patch(
+            "generate_adversarial_image.eot_loss", side_effect=lambda image, *args: image.sum(),
+        ), patch(
+            "generate_adversarial_image.soft_penalty", return_value=torch.tensor(0.0)
+        ):
+            generate_adversarial_image(
+                vae, nn.Identity(), Image.new("RGB", (32, 32)), 2,
+                steps=4, k=1, epsilon=8 / 255, penalty_weight=10,
+                learning_rate=0.1, smoothing_interval=5, kernel_size=3, sigma=0.5,
+                width=32, height=32, crop_size=16,
+                mean=cfg.IMAGENET_MEAN, std=cfg.IMAGENET_STD, log_interval=4,
+            )
+        self.assertEqual(rates, [0.1] * 4)
 
     def test_function_uses_passed_models_and_settings_without_saving(self):
         image = Image.new("RGB", (32, 32), (100, 150, 200))
