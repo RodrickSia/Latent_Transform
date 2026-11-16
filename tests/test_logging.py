@@ -132,6 +132,27 @@ class ExperimentTests(unittest.TestCase):
                 manifest = json.loads((self.output / "resnet50" / "test" / "run.json").read_text())
                 self.assertIs(manifest["settings"]["lr_schedule"], expected)
 
+    def test_linf_eps_flag_reaches_attack_and_manifest(self):
+        for extra, expected in (((), None), (("--linf-eps", "8"), 8 / 255)):
+            with self.subTest(extra=extra):
+                captured = []
+
+                def fake_attack(vae, surrogate, image, label, **settings):
+                    captured.append(settings["linf_eps"])
+                    return Image.new("RGB", (cfg.W, cfg.H))
+
+                shutil.rmtree(self.output, ignore_errors=True)
+                with patch.object(main, "generate_adversarial_image", side_effect=fake_attack):
+                    self.run_main("--transfer-model", "resnet50", "--limit", "1", *extra)
+                self.assertEqual(captured, [expected])
+                manifest = json.loads((self.output / "resnet50" / "test" / "run.json").read_text())
+                self.assertEqual(manifest["settings"]["linf_eps"], expected)
+
+    def test_invalid_linf_eps(self):
+        for value in ("0", "-4", "300"):
+            with self.subTest(value=value), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                main.parse_args(["--transfer-model", "all", "--run-name", "x", "--linf-eps", value])
+
     def test_invalid_cli_arguments(self):
         for args in (
             ["--transfer-model", "unknown"],
@@ -424,6 +445,51 @@ class SingleImageTests(unittest.TestCase):
         self.assertFalse(surrogate.training)
         self.assertTrue(all(parameter.grad is None for parameter in surrogate.parameters()))
 
+
+
+
+class LinfBudgetTests(unittest.TestCase):
+    def attack(self, linf_eps, seen):
+        def loss(image, *args):
+            seen.append(image.detach().clone())
+            return image.sum() * 100  # pushes every pixel up, far past any budget
+
+        clean = Image.new("RGB", (32, 32), (100, 150, 200))
+        with patch("generate_adversarial_image.eot_loss", side_effect=loss), patch(
+            "generate_adversarial_image.soft_penalty", return_value=torch.tensor(0.0)
+        ):
+            output = generate_adversarial_image(
+                TinyVAE(), nn.Identity(), clean, 2,
+                steps=5, k=1, epsilon=8 / 255, penalty_weight=0, learning_rate=1.0,
+                smoothing_interval=10, kernel_size=3, sigma=0.5, width=32, height=32,
+                crop_size=16, mean=cfg.IMAGENET_MEAN, std=cfg.IMAGENET_STD,
+                log_interval=5, linf_eps=linf_eps,
+            )
+        return clean, output
+
+    def test_budget_holds_in_the_loss_and_in_the_saved_image(self):
+        for eps in (4, 8, 16):
+            with self.subTest(eps=eps):
+                seen = []
+                clean, output = self.attack(eps / 255, seen)
+                x0 = ToTensor()(clean)
+                for image in seen:  # every loss evaluation sees an in-budget image
+                    self.assertLessEqual((image[0] - x0).abs().max().item(), eps / 255 + 1e-6)
+                delta = torch.tensor(
+                    __import__("numpy").asarray(output, dtype="int16")
+                    - __import__("numpy").asarray(clean, dtype="int16")
+                )
+                self.assertLessEqual(delta.abs().max().item(), eps)
+                self.assertGreater(delta.abs().max().item(), 0)  # the attack still moved
+
+    def test_default_is_unconstrained(self):
+        seen = []
+        clean, _ = self.attack(None, seen)
+        self.assertGreater((seen[-1][0] - ToTensor()(clean)).abs().max().item(), 16 / 255)
+
+    def test_rejects_invalid_budget(self):
+        with self.assertRaises(ValueError):
+            self.attack(0.0, [])
 
 if __name__ == "__main__":
     unittest.main()

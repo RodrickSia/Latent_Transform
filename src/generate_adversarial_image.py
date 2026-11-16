@@ -3,6 +3,7 @@ import time
 from collections.abc import Sequence
 from typing import TypedDict, cast
 
+import numpy as np
 import torch
 from diffusers import AutoencoderKL
 from diffusers.image_processor import VaeImageProcessor
@@ -37,6 +38,7 @@ class AttackSettings(TypedDict):
     latent_mode: bool
     lr_schedule: bool
     log_interval: int
+    linf_eps: float | None
 
 
 def generate_adversarial_image(
@@ -64,6 +66,7 @@ def generate_adversarial_image(
     latent_mode: bool = False,
     lr_schedule: bool = False,
     log_interval: int,
+    linf_eps: float | None = None,
 ) -> Image.Image:
     """Attack one PIL image and return its final RGB image.
 
@@ -73,11 +76,23 @@ def generate_adversarial_image(
     With ``lr_schedule`` the Adam step size is ``learning_rate * gamma``, where
     gamma (clamped to [0.1, 10]) shrinks by 0.9 when the mean pixel distance
     grows and grows by 1.1 when it shrinks. Without it the rate is constant.
+
+    With ``linf_eps`` (0-1 scale) the L-inf budget is enforced inside the loop:
+    every step the loss is computed on
+    ``x_adv = clamp(x0 + eps * tanh((D(z) - D(z0)) / eps), 0, 1)``, so the
+    optimizer only sees images within ``eps`` of the clean image. The change is
+    measured against the VAE reconstruction D(z0), so reconstruction error does
+    not use up the budget, and tanh keeps a gradient at the bound (a clamp
+    would zero it). The returned PNG is clipped again in uint8 space, so
+    ``max|x_adv - x0| <= eps`` holds exactly. ``None`` (default) keeps the
+    original unconstrained attack, unchanged.
     """
     if min(steps, k, smoothing_interval, log_interval) <= 0:
         raise ValueError("Steps, EOT samples, smoothing interval, and log interval must be positive.")
     if not 0 <= label < 1000:
         raise ValueError("Label must be an ImageNet class index in [0, 999].")
+    if linf_eps is not None and not 0 < linf_eps <= 1:
+        raise ValueError("linf_eps must be in (0, 1] (0-1 pixel scale) or None.")
     vae.eval().requires_grad_(False)
     surrogate_model.eval().requires_grad_(False)
     device = next(vae.parameters()).device
@@ -93,6 +108,22 @@ def generate_adversarial_image(
     logger.info("Latent ready | shape=%s | dtype=%s", tuple(z.shape), z.dtype)
     optimizer = torch.optim.Adam([z], lr=learning_rate)
     original = (x.float() / 2 + 0.5).clamp(0, 1)
+    reference = None
+    if linf_eps is not None:
+        # Exact clean pixels (x is float16) and the VAE reconstruction to anchor the change.
+        original = torch.from_numpy(np.asarray(resized, dtype=np.float32) / 255).permute(2, 0, 1)
+        original = original.unsqueeze(0).to(device)
+        with torch.no_grad():
+            reconstruction = vae.decode(z_0.to(dtype=vae.dtype), return_dict=False)[0]  # pyright: ignore[reportArgumentType]
+            reference = reconstruction.float() / 2 + 0.5
+        logger.info("In-loop L-inf budget | eps=%.6f (%.2f/255)", linf_eps, linf_eps * 255)
+
+    def bounded(decoded: torch.Tensor) -> torch.Tensor:
+        """Decoder output -> image in [0, 1] (bounded to the eps-ball when enabled)."""
+        image = decoded.float() / 2 + 0.5
+        if linf_eps is None or reference is None:
+            return image
+        return (original + linf_eps * torch.tanh((image - reference) / linf_eps)).clamp(0, 1)
     previous_distance = None
     gamma = 1.0
 
@@ -105,7 +136,8 @@ def generate_adversarial_image(
         decoded = vae.decode(z.to(dtype=vae.dtype), return_dict=False)[0]  # pyright: ignore[reportArgumentType]
         # Algorithm 1 evaluates both loss terms on the raw decoder output; the
         # soft penalty, not a clamp, is what keeps pixels inside [0, 1].
-        adversarial = decoded.float() / 2 + 0.5
+        # With linf_eps both terms use the budget-bounded image instead.
+        adversarial = bounded(decoded)
         classification_loss = eot_loss(
             adversarial, target, surrogate_model, k, crop_size, mean, std,
             objective, kappa,
@@ -172,6 +204,13 @@ def generate_adversarial_image(
         decoded = vae.decode(z.to(dtype=vae.dtype), return_dict=False)[0]  # pyright: ignore[reportArgumentType]
         if not torch.isfinite(decoded).all().item():
             raise FloatingPointError("Non-finite final decoded image.")
+        if linf_eps is not None:
+            clean = np.asarray(resized, dtype=np.int16)
+            adversarial = bounded(decoded)[0].permute(1, 2, 0).cpu().numpy()
+            pixels = np.rint(adversarial * 255).astype(np.int16)
+            budget = int(np.floor(linf_eps * 255 + 1e-6))
+            pixels = np.clip(pixels, clean - budget, clean + budget).clip(0, 255).astype(np.uint8)
+            return Image.fromarray(pixels)
         return cast(
             list[Image.Image], processor.postprocess(decoded.float(), output_type="pil")
         )[0]

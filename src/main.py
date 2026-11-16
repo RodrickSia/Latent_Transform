@@ -60,6 +60,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "distance grows, x1.1 when it shrinks, clamped to [0.1, 10]. Default: constant rate.",
     )
     parser.add_argument(
+        "--linf-eps", type=float, default=None,
+        help="Enforce an L-inf budget (0-255 scale, e.g. 8 or 16) inside the optimization: "
+        "the loss is computed on x0 + eps*tanh((D(z) - D(z0))/eps) every step and the saved "
+        "PNG satisfies max|x_adv - x0| <= eps. Default: off (original unconstrained attack).",
+    )
+    parser.add_argument(
         "--resume", action="store_true",
         help="Reuse an existing run directory and skip images that were already generated.",
     )
@@ -75,6 +81,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--run-name must be a non-empty name without path separators")
     if args.kappa < 0:
         parser.error("--kappa must be non-negative")
+    if args.linf_eps is not None and not 0 < args.linf_eps <= 255:
+        parser.error("--linf-eps must be in (0, 255]")
     return args
 
 
@@ -176,6 +184,7 @@ def run_experiment(args: argparse.Namespace, run_dir: Path) -> None:
         "latent_mode": args.latent_mode,
         "lr_schedule": args.lr_schedule,
         "log_interval": cfg.LOG_INTERVAL,
+        "linf_eps": None if args.linf_eps is None else args.linf_eps / 255,
     }
     manifest = {
         "status": "running", "run_name": args.run_name, "surrogate": args.surrogate, "targets": targets,
