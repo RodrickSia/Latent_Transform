@@ -5,7 +5,7 @@ from typing import Sequence
 import torch
 import torch.nn as nn
 
-from utils import apply_perturbation
+from vae.utils import apply_perturbation
 
 
 def margin_loss(

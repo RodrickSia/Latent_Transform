@@ -10,7 +10,7 @@ export PYTHONPATH=src
 # Pixel-space penalty (no --latent-mode), over each penalty norm.
 for objective in ce margin; do
     for norm in none l1 l2 paper; do
-        python src/main.py \
+        python -m vae.main \
             --surrogate resnet50 \
             --transfer-model all \
             --objective "$objective" \

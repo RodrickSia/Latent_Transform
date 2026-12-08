@@ -10,3 +10,9 @@ wheels/
 .venv
 data/
 outputs/
+# Experiment results (kept out of git; experiment metrics go to W&B)
+artifacts/
+src/explainability/results/
+src/explainability/masked/
+src/explainability/visualize/
+src/explainability/*.png

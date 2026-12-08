@@ -22,7 +22,7 @@ for latent in "${latent_modes[@]}"; do
             extra=(--latent-mode)
             name="${name}_latent"
         fi
-        python src/main.py \
+        python -m vae.main \
             --surrogate resnet50 \
             --transfer-model all \
             --penalty-norm "$norm" \

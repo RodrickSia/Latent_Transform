@@ -7,7 +7,7 @@ export PYTHONPATH=src
 pids=()
 for norm in l1 l2 paper none; do
     name="resnet50_margin_kappa9999_${norm}_pixel"
-    python src/main.py \
+    python -m vae.main \
         --surrogate resnet50 \
         --transfer-model all \
         --objective margin \

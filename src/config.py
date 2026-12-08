@@ -5,6 +5,7 @@ DEVICE = "cuda"
 VAE_MODEL = "stable-diffusion-v1-5/stable-diffusion-v1-5"
 IMAGENET_DIR = Path(__file__).resolve().parents[1] / "data" / "imagenet_eval"
 OUTPUT_DIR = Path(__file__).resolve().parents[1] / "outputs"
+TRAIN_DIR = Path(__file__).resolve().parents[1] / "data" / "imagenet_train"  # PHN training images, disjoint from IMAGENET_DIR
 LOG_INTERVAL = 10
 
 T = 150  # adversarial optimization steps
@@ -26,5 +27,13 @@ SMOOTH_KERNEL_SIZE = 3  # must be odd
 SMOOTH_SIGMA = 0.5
 
 OBJECTIVE = "margin"  # surrogate objective: "margin" (CW) or "ce" (paper)
-KAPPA = 0.0  # margin confidence; only used when OBJECTIVE == "margin"
+KAPPA = 9999.0  # margin confidence; only used when OBJECTIVE == "margin". Was 0.0, which stops the gradient as soon as the surrogate is fooled
 PENALTY_NORM = "l2"  # "l2", "l1", "paper" (epsilon hinge), or "none"
+
+# VLM attack (src/vlm): image-text retrieval test sets, written by src/download_retrieval_eval.py
+DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+
+
+def retrieval_dir(name: str) -> Path:
+    """data/<name>_test, e.g. data/flickr30k_test; flickr30k_full -> data/flickr30k (all 31014 images)."""
+    return DATA_DIR / "flickr30k" if name == "flickr30k_full" else DATA_DIR / f"{name}_test"

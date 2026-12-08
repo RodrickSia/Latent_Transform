@@ -13,10 +13,10 @@ from torch import nn
 from torchvision.transforms import Compose, Resize, ToTensor
 
 import config as cfg
-import main
-from generate_adversarial_image import generate_adversarial_image
-from loss import eot_loss, margin_loss, soft_penalty
-from utils import apply_perturbation
+from vae import autoencoder, main
+from vae.generate_adversarial_image import generate_adversarial_image
+from vae.loss import eot_loss, margin_loss, soft_penalty
+from vae.utils import apply_perturbation
 
 
 class TinyVAE(nn.Module):
@@ -59,7 +59,7 @@ class ExperimentTests(unittest.TestCase):
             ).to(device).eval().requires_grad_(False)
             return model, ToTensor(), "test-weights"
 
-        with patch.object(main.AutoencoderKL, "from_pretrained", return_value=TinyVAE()), patch.object(
+        with patch.object(autoencoder.AutoencoderKL, "from_pretrained", return_value=TinyVAE()), patch.object(
             main, "load_classifier", side_effect=load_classifier
         ):
             main.main([
@@ -95,6 +95,15 @@ class ExperimentTests(unittest.TestCase):
             len((run / "resnet152_predictions.csv").read_text().splitlines()), 2
         )
 
+    def test_early_stop_when_enabled(self):
+        # The tiny surrogate already misclassifies the image, so a threshold of 0 stops at step 1.
+        self.run_main("--transfer-model", "resnet152", "--limit", "1", "--early-stop-margin", "0")
+        run = next((self.output / "resnet50").iterdir())
+        text = (run / "run.log").read_text()
+        self.assertIn("Early stop at step 1/3", text)
+        self.assertNotIn("Step 2/3 (pre-update)", text)
+        self.assertEqual(json.loads((run / "run.json").read_text())["settings"]["early_stop_margin"], 0.0)
+
     def test_all_targets_and_all_images(self):
         self.run_main("--surrogate", "vgg16", "--transfer-model", "all")
         run = next((self.output / "vgg16").iterdir())
@@ -104,7 +113,7 @@ class ExperimentTests(unittest.TestCase):
         self.assertTrue(all(result["total"] == 2 for result in results.values()))
 
     def test_nonfinite_loss_logged_without_saving_or_evaluation(self):
-        with patch("generate_adversarial_image.eot_loss", return_value=torch.tensor(float("nan"))):
+        with patch("vae.generate_adversarial_image.eot_loss", return_value=torch.tensor(float("nan"))):
             with self.assertRaisesRegex(FloatingPointError, "step 1/3"):
                 self.run_main("--transfer-model", "resnet50")
         run = next((self.output / "resnet50").iterdir())
@@ -370,13 +379,13 @@ class SingleImageTests(unittest.TestCase):
                     return (output + (2 * distance - 1),)
 
                 vae = TinyVAE()
-                with patch("generate_adversarial_image.torch.optim.Adam", RecordingAdam), patch.object(
+                with patch("vae.generate_adversarial_image.torch.optim.Adam", RecordingAdam), patch.object(
                     vae, "decode", side_effect=decode
                 ), patch(
-                    "generate_adversarial_image.eot_loss",
+                    "vae.generate_adversarial_image.eot_loss",
                     side_effect=lambda image, *args: image.sum(),
                 ), patch(
-                    "generate_adversarial_image.soft_penalty", return_value=torch.tensor(0.0)
+                    "vae.generate_adversarial_image.soft_penalty", return_value=torch.tensor(0.0)
                 ):
                     generate_adversarial_image(
                         vae, nn.Identity(), Image.new("RGB", (32, 32)), 2,
@@ -407,12 +416,12 @@ class SingleImageTests(unittest.TestCase):
             return (output + (2 * next(distances, 0.2) - 1),)
 
         vae = TinyVAE()
-        with patch("generate_adversarial_image.torch.optim.Adam", RecordingAdam), patch.object(
+        with patch("vae.generate_adversarial_image.torch.optim.Adam", RecordingAdam), patch.object(
             vae, "decode", side_effect=decode
         ), patch(
-            "generate_adversarial_image.eot_loss", side_effect=lambda image, *args: image.sum(),
+            "vae.generate_adversarial_image.eot_loss", side_effect=lambda image, *args: image.sum(),
         ), patch(
-            "generate_adversarial_image.soft_penalty", return_value=torch.tensor(0.0)
+            "vae.generate_adversarial_image.soft_penalty", return_value=torch.tensor(0.0)
         ):
             generate_adversarial_image(
                 vae, nn.Identity(), Image.new("RGB", (32, 32)), 2,
@@ -455,8 +464,8 @@ class LinfBudgetTests(unittest.TestCase):
             return image.sum() * 100  # pushes every pixel up, far past any budget
 
         clean = Image.new("RGB", (32, 32), (100, 150, 200))
-        with patch("generate_adversarial_image.eot_loss", side_effect=loss), patch(
-            "generate_adversarial_image.soft_penalty", return_value=torch.tensor(0.0)
+        with patch("vae.generate_adversarial_image.eot_loss", side_effect=loss), patch(
+            "vae.generate_adversarial_image.soft_penalty", return_value=torch.tensor(0.0)
         ):
             output = generate_adversarial_image(
                 TinyVAE(), nn.Identity(), clean, 2,

@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")" || exit 1
 export PYTHONPATH=src
 
-python src/main.py \
+python -m vae.main \
     --surrogate resnet50 \
     --transfer-model all \
     --objective ce \
