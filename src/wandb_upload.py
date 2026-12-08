@@ -520,16 +520,23 @@ def main() -> None:
     if args.mode == "online" and not args.no_skip_existing:
         try:
             api = wandb.Api()
-            existing = {r.id for r in api.runs(f"{args.entity or api.default_entity}/{args.project}")}
+            remote = list(api.runs(f"{args.entity or api.default_entity}/{args.project}"))
+            existing = {r.id for r in remote} | {r.name for r in remote}   # names too: re-uploads used other id suffixes
         except Exception as exc:  # project does not exist yet
             print("no existing runs found:", type(exc).__name__)
     done = 0
     for item in items:
-        if rid(item["name"], args.id_suffix) in existing:
+        if rid(item["name"], args.id_suffix) in existing or item["name"] in existing:
             print("skip (exists):", item["name"])
             continue
         print("uploading:", item["name"], flush=True)
-        upload(item, wandb, args, args.samples)
+        try:
+            upload(item, wandb, args, args.samples)
+        except wandb.errors.CommError as exc:
+            if "previously created and deleted" not in str(exc):
+                raise
+            print("skip (deleted on W&B before; re-upload with --id-suffix to restore):", item["name"])
+            continue
         done += 1
     print(f"done: {done} uploaded, {len(items) - done} skipped")
 
