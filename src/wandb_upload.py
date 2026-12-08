@@ -8,6 +8,9 @@
 Per attack run (outputs/<surrogate>/<run>): settings, per-model ASR (plain and clean-correct), mean transfer,
 PSNR / L-inf, the post-hoc eps-clip table, the mean loss per optimization step, insertion/deletion AUC
 (raw and Gaussian-smoothed maps) with their curve plots, and 50 sample images (clean | adversarial | |diff| x4).
+Per VLM run (outputs/vlm/<task>_<dataset>/<surrogate>/<run>): settings, per-target ASR (zero-shot) or
+TR/IR@K (retrieval), PSNR / SSIM / HM / ACD / RCD where computed, the loss curve and sample images. Runs still
+being generated (no results yet) are skipped; partially scored retrieval runs are uploaded as incomplete.
 Per PHN run: settings, the Pareto front table, the training losses and the front plots.
 One extra "figures" run holds the saved comparison figures.
 
@@ -50,6 +53,18 @@ def attack_runs(only: str | None):
         for d in sorted((OUT / surrogate).iterdir()):
             if (d / "run.json").exists() and (not only or only in d.name):
                 yield surrogate, d
+
+
+def vlm_runs(only: str | None):
+    for d in sorted((OUT / "vlm").glob("*/*/*")) if (OUT / "vlm").exists() else []:
+        if (d / "run.json").exists() and (not only or only in d.name):
+            yield d
+
+
+def clean_dir_for(meta: dict) -> Path:
+    if meta.get("task") == "retrieval":
+        return ROOT / "data" / "flickr30k" / "images" if "flickr" in meta["dataset"] else ROOT / "data" / "coco_test"
+    return DATA
 
 
 def phn_runs(only: str | None):
@@ -179,9 +194,9 @@ def sample_names(image_dir: Path, count: int) -> list[str]:
     return [names[i] for i in np.linspace(0, len(names) - 1, count).round().astype(int)]
 
 
-def composite(image_dir: Path, name: str) -> Image.Image:
+def composite(image_dir: Path, name: str, clean_dir: Path = DATA) -> Image.Image:
     stem = name.replace("_adversarial.png", "")
-    clean = Image.open(DATA / f"{stem}.png").convert("RGB").resize((256, 256))
+    clean = Image.open(clean_dir / f"{stem}.png").convert("RGB").resize((256, 256))
     adv = Image.open(image_dir / name).convert("RGB").resize((256, 256))
     diff = np.clip(np.abs(np.asarray(adv, dtype=np.int16) - np.asarray(clean, dtype=np.int16)) * 4, 0, 255).astype(np.uint8)
     sheet = Image.new("RGB", (768, 256))
@@ -212,6 +227,21 @@ def plan(only: str | None, samples: int) -> list[dict]:
                           results_path=results_path if results_path.exists() else None, complete=complete, generated=generated,
                           auc=auc, plots=plots, n_samples=min(samples, len(list((d / 'images').glob('*_adversarial.png')))),
                           eps_clip=eps_clip_rows(surrogate, d)))
+    for d in vlm_runs(only):
+        meta = read_json(d / "run.json")
+        generated = len(list((d / "images").glob("*_adversarial.png"))) if (d / "images").exists() else 0
+        complete = (d / "results.json").exists()
+        partial = sorted(d.glob("eval_first*/results.json"))
+        results_path = d / "results.json" if complete else (partial[-1] if partial else None)
+        if generated == 0 or results_path is None:      # still running, nothing scored yet
+            continue
+        key = f"{d.parent.name}/{d.name}"
+        summary = read_json(d.parent.parent / "summary.json").get(key, {}) if (d.parent.parent / "summary.json").exists() else {}
+        conf = read_json(d / "confidence_drop.json") if (d / "confidence_drop.json").exists() else {}
+        items.append(dict(kind="vlm", dir=d, name=f"vlm/{d.parent.parent.name}/{key}", meta=meta, complete=complete,
+                          results_path=results_path, generated=generated, summary=summary, conf=conf,
+                          scored_on=None if complete else int(results_path.parent.name.removeprefix("eval_first")),
+                          n_samples=min(samples, generated)))
     for d in phn_runs(only):
         rays = sorted((d / "rays").glob("*/images/*_adversarial.png")) if (d / "rays").exists() else []
         items.append(dict(kind="phn", dir=d, name=f"phn/{d.name}", n_samples=min(samples, len(rays)), rays=rays))
@@ -239,6 +269,16 @@ def upload(item: dict, wandb, args, samples: int) -> None:
         meta = item["meta"]
         config, tags, group = clean_config(meta["settings"], meta), tags_for(meta["settings"], item["surrogate"], item["complete"]), item["surrogate"]
         config.update(status=meta["status"] if item["complete"] else "incomplete", images_generated=item["generated"])
+        if "3.5" in str(meta.get("vae", "")):
+            tags.append("vae-sd3.5")
+    elif kind == "vlm":
+        meta = item["meta"]
+        config = {k: v for k, v in meta["settings"].items() if k not in ("mean", "std")}
+        config.update(task=meta["task"], dataset=meta["dataset"], surrogate=meta["surrogate"], surrogate_weights=meta["surrogate_weights"],
+                      vae=meta["vae"], seed=meta["seed"], n_images=len(meta["images"]), images_generated=item["generated"],
+                      elapsed_seconds=meta.get("elapsed_seconds"), status=meta["status"] if item["complete"] else "incomplete")
+        tags = ["vlm", meta["task"], *tags_for(meta["settings"], meta["surrogate"], item["complete"])]
+        group = f"vlm-{meta['task']}_{meta['dataset']}"
     elif kind == "phn":
         a = read_json(item["dir"] / "phn_run.json")["args"]
         config = {k: (Path(v).name if isinstance(v, str) and v.startswith("/") else v) for k, v in a.items()}
@@ -263,6 +303,33 @@ def upload(item: dict, wandb, args, samples: int) -> None:
         for key, path in item["plots"]:
             run.log({key: wandb.Image(str(path))})
         run.log({"samples": [wandb.Image(composite(d / "images", n), caption=n.replace("_adversarial.png", "") + "  |  clean · adversarial · |diff|×4")
+                             for n in sample_names(d / "images", samples)]})
+    elif kind == "vlm":
+        d, meta, results = item["dir"], item["meta"], read_json(item["results_path"])
+        for step, (loss, objective) in loss_curve(d / "run.log").items():
+            run.log({"attack/mean_loss": loss, "attack/mean_objective": objective, "attack/step": step}, step=step)
+        run.summary.update({"images_generated": item["generated"], "complete": item["complete"]})
+        if item["scored_on"]:
+            run.summary["scored_on_images"] = item["scored_on"]
+        sur, others = meta["surrogate"], [t for t in results if t != meta["surrogate"]]
+        if meta["task"] == "zeroshot":
+            run.summary.update(summary_metrics(sur, results, None))
+            run.log({"results_per_model": results_table(wandb, results)})
+        else:
+            cols = [k for k in results[sur] if k.endswith("_pct") or k.endswith("queries")]
+            for t, v in results.items():
+                run.summary.update({f"{k}/{t}": v[k] for k in cols})
+            for k in ("tr_asr_pct", "ir_asr_pct", "tr@1_adversarial_pct", "ir@1_adversarial_pct"):
+                if k in results[sur]:
+                    run.summary[f"transfer_mean/{k}"] = st.mean(results[t][k] for t in others)
+            run.log({"results_per_model": wandb.Table(columns=["Model", *cols], data=[[t, *[rnd(v[k]) for k in cols]] for t, v in results.items()])})
+        names = {"psnr": "psnr_db", "ssim": "ssim", "l1": "mean_abs_change_255", "linf": "linf_255", "hm": "hm_transfer_ssim",
+                 "hm_cc": "hm_transfer_clean_correct_ssim", "acd": "acd_mean", "rcd": "rcd_mean", "hm_acd": "hm_acd", "hm_rcd": "hm_rcd"}
+        run.summary.update({v: item["summary"][k] for k, v in names.items() if k in item["summary"]})
+        for t, v in item["conf"].items():
+            run.summary.update({f"acd/{t}": v["acd"], f"rcd/{t}": v["rcd"]})
+        clean_dir = clean_dir_for(meta)
+        run.log({"samples": [wandb.Image(composite(d / "images", n, clean_dir), caption=n.replace("_adversarial.png", "") + "  |  clean · adversarial · |diff|×4")
                              for n in sample_names(d / "images", samples)]})
     elif kind == "phn":
         d = item["dir"]
@@ -426,6 +493,8 @@ def main() -> None:
         extra = ""
         if i["kind"] == "attack":
             extra = f" | quality={'yes' if i['quality'] else 'no'} auc={len([k for k in i['auc'] if k.endswith('insertion_map')])} plots={len(i['plots'])} eps_clip={len(i['eps_clip'])}"
+        if i["kind"] == "vlm":
+            extra = f" | complete={i['complete']} scored_on={i['scored_on'] or 'all'} summary={'yes' if i['summary'] else 'no'} conf_drop={'yes' if i['conf'] else 'no'}"
         print(f"  [{i['kind']:<7}] {i['name']:<70} samples={i['n_samples']:>3}{extra}")
     if args.dry_run:
         return
